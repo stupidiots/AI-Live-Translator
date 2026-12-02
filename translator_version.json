@@ -1,7 +1,9 @@
 {
-  "min_version_code": 20,
-  "latest_version_code": 20,
+  "min_version_code": 25,
+  "latest_version_code": 25,
   "update_url": "https://stupidiots.github.io/AI-Live-Translator/",
-  "message_en": "A new version of AI Live Translator is available. Please update to keep translating.",
-  "message_my": "AI Live Translator ဗားရှင်းအသစ် ရပါပြီ။ ဆက်လက် အသုံးပြုနိုင်ဖို့ update လုပ်ပေးပါ။"
+  "message_en": "AI Live Translator v1.16 is available. Please update to keep translating.",
+  "message_my": "AI Live Translator ဗားရှင်းအသစ် v1.16 ရပါပြီ။ ဆက်လက် အသုံးပြုနိုင်ဖို့ update လုပ်ပေးပါ။",
+  "notes_en": "• Type & translate works even without a Gemini key — automatic fallback translation (Burmese included)\n• Stability improvements and bug fixes",
+  "notes_my": "• Gemini key မရှိလည်း စာရိုက် ဘာသာပြန် ရပြီ — အလိုအလျောက် fallback နဲ့ ပြန်ပေးတယ် (မြန်မာ အပါအဝင်)\n• တည်ငြိမ်မှု ပိုကောင်းအောင် ပြင်ဆင်ထားတယ်"
 }
