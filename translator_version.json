@@ -1,9 +1,9 @@
 {
-  "min_version_code": 25,
-  "latest_version_code": 25,
+  "min_version_code": 29,
+  "latest_version_code": 29,
   "update_url": "https://stupidiots.github.io/AI-Live-Translator/",
-  "message_en": "AI Live Translator v1.16 is available. Please update to keep translating.",
-  "message_my": "AI Live Translator ဗားရှင်းအသစ် v1.16 ရပါပြီ။ ဆက်လက် အသုံးပြုနိုင်ဖို့ update လုပ်ပေးပါ။",
-  "notes_en": "• Type & translate works even without a Gemini key — automatic fallback translation (Burmese included)\n• Stability improvements and bug fixes",
-  "notes_my": "• Gemini key မရှိလည်း စာရိုက် ဘာသာပြန် ရပြီ — အလိုအလျောက် fallback နဲ့ ပြန်ပေးတယ် (မြန်မာ အပါအဝင်)\n• တည်ငြိမ်မှု ပိုကောင်းအောင် ပြင်ဆင်ထားတယ်"
+  "message_en": "AI Live Translator v1.20 is available. Please update to keep translating.",
+  "message_my": "AI Live Translator ဗားရှင်းအသစ် v1.20 ရပါပြီ။ ဆက်လက် အသုံးပြုနိုင်ဖို့ update လုပ်ပေးပါ။",
+  "notes_en": "• New Camera mode — Gemini describes everything the camera sees in your language and translates signs and text aloud\n• Faster Gemini 4 Live Translate model for one-way translation\n• Conversation mode no longer repeats your own words back",
+  "notes_my": "• Camera mode အသစ် — ကင်မရာ မြင်သမျှကို သင့်ဘာသာစကားနဲ့ ပြောပြပြီး ဆိုင်းဘုတ်/စာသားတွေကို ဘာသာပြန် ဖတ်ပြတယ်\n• တစ်လမ်းသွား ဘာသာပြန်မှာ Gemini 4 Live Translate model အသစ် — ပိုမြန်တယ်\n• Conversation mode မှာ ကိုယ့်စကားကို ပြန်မပြောတော့ဘူး"
 }
