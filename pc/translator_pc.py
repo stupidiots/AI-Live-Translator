@@ -1,5 +1,6 @@
 # AI Live Translator — PC (Windows) version
-# Mirrors the Android v1.9 feature set:
+# PC v1.2: model setup mirrors Android v1.22 (Gemini 4 Live Translate
+# default, 3.5 Live Translate still selectable, echo OFF). Feature set:
 #   * Gemini Live Translate (BYOK — each user brings their own API key)
 #   * Two capture modes: system audio (WASAPI loopback) and microphone
 #   * Dual subtitles (original + translation), floating subtitle overlay
@@ -33,9 +34,17 @@ except ImportError:  # plain PyAudio has no WASAPI loopback; mic still works
 import websockets
 
 APP_NAME = "AI Live Translator"
-PC_VERSION_CODE = 2
-PC_VERSION_NAME = "1.1"
-MODEL = "gemini-3.5-live-translate-preview"
+PC_VERSION_CODE = 3
+PC_VERSION_NAME = "1.2"
+# Live Translate models (id -> display name), mirroring Android v1.22:
+# Gemini 4 Live Translate is the default; 3.5 stays selectable in the UI.
+# (The PC app is translate-only — it has no conversation / non-translate
+# mode, so Android's gemini-4-live conversation model does not apply here.)
+MODELS = [
+    ("gemini-4-live-translate", "Live Translate 4 (အသစ် — အမြန်ဆုံး)"),
+    ("gemini-3.5-live-translate-preview", "Live Translate 3.5 (ယခင်)"),
+]
+DEFAULT_MODEL = "gemini-4-live-translate"
 WS_URL = ("wss://generativelanguage.googleapis.com/ws/"
           "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
 TOKEN_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens"
@@ -67,6 +76,7 @@ STR = {
         "api_key": "Gemini API key",
         "key_hint": "Your own key from Google AI Studio. Saved only on this PC.",
         "mode": "Audio source",
+        "model": "Model",
         "system_audio": "System audio (PC sound)",
         "mic": "Microphone",
         "target": "Translate to",
@@ -104,6 +114,7 @@ STR = {
         "api_key": "Gemini API key",
         "key_hint": "Google AI Studio က ရတဲ့ ကိုယ်ပိုင် key ထည့်ပါ။ ဒီ PC ပေါ်မှာပဲ သိမ်းထားပါတယ်။",
         "mode": "အသံ အရင်းအမြစ်",
+        "model": "မော်ဒယ်",
         "system_audio": "System audio (PC အသံ)",
         "mic": "မိုက်ခရိုဖုန်း",
         "target": "ဘာသာပြန်မည့် ဘာသာ",
@@ -151,12 +162,24 @@ class Settings:
         self.data = {
             "api_key": "", "mode": "system", "target": "my", "voice": "Puck",
             "volume": 100, "ui_lang": "my", "dub_device": -1,
+            "model": DEFAULT_MODEL, "model_v4_migrated": False,
         }
         try:
             with open(settings_path(), "r", encoding="utf-8") as f:
                 self.data.update(json.load(f))
         except Exception:
             pass
+        if self.data.get("model") not in dict(MODELS):
+            self.data["model"] = DEFAULT_MODEL
+        # One-time migration (mirrors Android v1.17): users on the old 3.5
+        # Live Translate default move to Gemini 4 Live Translate. A
+        # deliberate later re-selection of 3.5 in the UI is respected
+        # (the flag stays set, so this never runs twice).
+        if not self.data.get("model_v4_migrated", False):
+            self.data["model_v4_migrated"] = True
+            if self.data.get("model") == "gemini-3.5-live-translate-preview":
+                self.data["model"] = DEFAULT_MODEL
+            self.save()
 
     def save(self):
         try:
@@ -244,6 +267,7 @@ class GeminiClient:
         self.api_key = ""
         self.voice = "Puck"
         self.target_code = "my"
+        self.model = DEFAULT_MODEL
         self.token = None
         self.resumption_handle = None
         self.setup_done = False
@@ -256,10 +280,11 @@ class GeminiClient:
         self._send_lock = None
 
     # ---------- public API (called from GUI thread) ----------
-    def start(self, api_key, voice, target_code):
+    def start(self, api_key, voice, target_code, model=DEFAULT_MODEL):
         self.api_key = api_key
         self.voice = voice
         self.target_code = target_code
+        self.model = model
         self.closed_by_user = False
         self.resumption_handle = None
         self.token = None
@@ -293,7 +318,7 @@ class GeminiClient:
         if self.resumption_handle and not self.resume_tried_since_ready:
             self._run(self._resume())
         else:
-            self.start(self.api_key, self.voice, self.target_code)
+            self.start(self.api_key, self.voice, self.target_code, self.model)
 
     # ---------- internals ----------
     def _run(self, coro):
@@ -411,11 +436,14 @@ class GeminiClient:
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig":
                                              {"voiceName": self.voice}}},
+            # Echo OFF (mirrors Android v1.19): with echo on, the
+            # translate model repeats the source-language opening back
+            # at the user before the translation.
             "translationConfig": {"targetLanguageCode": self.target_code,
-                                  "echoTargetLanguage": True},
+                                  "echoTargetLanguage": False},
         }
         setup = {
-            "model": "models/" + MODEL,
+            "model": "models/" + self.model,
             "generationConfig": gen,
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
@@ -799,6 +827,13 @@ class App:
         ttk.Combobox(right, textvariable=self.voice_var, state="readonly",
                      values=VOICES).pack(fill="x")
 
+        self.model_lbl = tk.Label(body, bg=BG, fg=MUTED, anchor="w")
+        self.model_lbl.pack(fill="x", pady=(2, 0))
+        self.model_var = tk.StringVar(value=dict(MODELS)[s["model"]])
+        ttk.Combobox(body, textvariable=self.model_var, state="readonly",
+                     values=[n for _, n in MODELS]).pack(fill="x",
+                                                         pady=(2, 8))
+
         self.dub_lbl = tk.Label(body, bg=BG, fg=MUTED, anchor="w")
         self.dub_lbl.pack(fill="x")
         self.dub_devices = self.engine.list_output_devices()
@@ -861,6 +896,7 @@ class App:
         self.mode_mic.config(text=t["mic"])
         self.target_lbl.config(text=t["target"])
         self.voice_lbl.config(text=t["voice"])
+        self.model_lbl.config(text=t["model"])
         self.dub_lbl.config(text=t["dub_device"])
         self.echo_hint.config(text=t["echo_hint"])
         self.vol_lbl.config(text=t["volume"])
@@ -910,6 +946,8 @@ class App:
         name_to_code = {n: c for c, n in LANGUAGES}
         s["target"] = name_to_code.get(self.target_var.get(), "my")
         s["voice"] = self.voice_var.get()
+        name_to_model = {n: c for c, n in MODELS}
+        s["model"] = name_to_model.get(self.model_var.get(), DEFAULT_MODEL)
         dub_index = -1
         for idx, name in self.dub_devices:
             if name == self.dub_var.get():
@@ -927,7 +965,7 @@ class App:
         self.is_ready = False
         self.reconnects = 0
         self.start_btn.config(text=t["stop"])
-        self.client.start(s["api_key"], s["voice"], s["target"])
+        self.client.start(s["api_key"], s["voice"], s["target"], s["model"])
 
     def _stop_session(self):
         t = STR[self.settings["ui_lang"]]
