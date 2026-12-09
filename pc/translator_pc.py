@@ -5,6 +5,10 @@
 #   * Two capture modes: system audio (WASAPI loopback) and microphone
 #   * Dual subtitles (original + translation), floating subtitle overlay
 #   * Adsterra Smartlink ad gate on every Start (5 s countdown, fail-open)
+#   * In-flow Adsterra banner panel at the bottom of the window — the
+#     same units as the Android app (320x50 + 300x250 + Social Bar),
+#     30 s rotation, in its own layout space; collapses away entirely
+#     if the webview cannot run (fail-open)
 #   * Facebook follow button, My/En UI toggle, dub volume slider
 #   * Session resumption + auto-reconnect, remote version check (fail-open)
 #
@@ -51,6 +55,82 @@ TOKEN_URL = "https://generativelanguage.googleapis.com/v1beta/auth_tokens"
 VERSION_URL = ("https://raw.githubusercontent.com/stupidiots/"
                "AI-Live-Translator/main/pc_version.json")
 SMARTLINK = "https://asiafilm.org/4/4ddc8d335c6aa45d829f3922abeec120"
+
+# ---- In-flow banner panel (PC v1.2, mirrors Android v1.21) ----
+# The SAME Adsterra units as the Android app (Ads.kt): the 320x50
+# banner, the 300x250 banner and the Social Bar, all on Jing's
+# stupidiots.github.io website placements. The keys / invoke URLs are
+# stored XOR-masked with the same scheme as Android's Obf (repeating
+# 8-byte key, Base64) so they do not sit in the exe as plain text.
+# They are only ever handed to the embedded webview's ad page on a
+# real user machine — never fetched or opened by any other code path.
+_AD_KEY = bytes([0x3F, 0x11, 0x5A, 0x27, 0x6C, 0x09, 0x44, 0x71])
+
+
+def _ad_decode(b64):
+    raw = base64.b64decode(b64)
+    return bytes(b ^ _AD_KEY[i % len(_AD_KEY)]
+                 for i, b in enumerate(raw)).decode("utf-8")
+
+
+_AD_BANNER_KEY = "XnBoQQ5qfBAPcjwQWz59RQkhYhcKPnAQWiNuF1xrckY="
+_AD_BANNER_INVOKE = ("V2UuVx8za15ddDZLAmwzCFBjMQkDeyNeDSN1Rg07IhNcKTsXD29z"
+                     "RggobhFcMXQXCCU7Ql49dEFdJ20=")
+_AD_BANNER300_KEY = "WXRjRFU7fUEJdzkRXT5zQ113OBRZOXZDW3dpRls/cEU="
+_AD_BANNER300_INVOKE = ("V2UuVx8za15ddDZLAmwzCFBjMQkDeyNeDSN1QQkwJ0gNKGoR"
+                        "CmpyQAgmaEUKa3dEDyNoQwo6JUYJJW4=")
+_AD_SOCIAL_SRC = ("V2UuVx8za15ddDZLAmwzCFBjMQkDeyNeDiV1EQ9sJkMOKW8QCD19SAwn"
+                  "O0QNOXFGDyI4HlVqfUAMKD8=")
+# The hosted banner page on the app's own landing site — used as the
+# ad document's base URL so the placements get a real document URL +
+# referrer, exactly as Android's 300x250 / Social Bar slots do.
+AD_PAGE_URL = "https://stupidiots.github.io/AI-Live-Translator/banner.html"
+AD_PANEL_HEIGHT = 306           # 320x50 + gap + 300x250, in-flow
+AD_ROTATE_MS = 30_000           # same 30 s rotation as Android
+AD_LOAD_TIMEOUT_MS = 15_000     # no load by then -> panel collapses
+
+
+def ad_html():
+    """The banner document: 320x50 unit, 300x250 unit, then the
+    Social Bar script (which injects its own bar into the page) —
+    the Android slot composition in one desktop page. Each invoke
+    script reads the atOptions set immediately before it."""
+    key = _ad_decode(_AD_BANNER_KEY)
+    src = _ad_decode(_AD_BANNER_INVOKE)
+    key300 = _ad_decode(_AD_BANNER300_KEY)
+    src300 = _ad_decode(_AD_BANNER300_INVOKE)
+    social = _ad_decode(_AD_SOCIAL_SRC)
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<style>html,body{{margin:0;padding:0;background:#0A0F1E;}}
+#s320{{width:320px;height:50px;margin:0 auto;overflow:hidden;}}
+#s300{{width:300px;height:250px;margin:6px auto 0;overflow:hidden;}}
+</style></head><body>
+<div id="s320">
+<script type="text/javascript">
+atOptions = {{'key' : '{key}','format' : 'iframe','height' : 50,'width' : 320,'params' : {{}}}};
+</script>
+<script type="text/javascript" src="{src}"></script>
+</div>
+<div id="s300">
+<script type="text/javascript">
+atOptions = {{'key' : '{key300}','format' : 'iframe','height' : 250,'width' : 300,'params' : {{}}}};
+</script>
+<script type="text/javascript" src="{src300}"></script>
+</div>
+<script type="text/javascript" src="{social}"></script>
+</body></html>"""
+
+
+def _ads_supported():
+    """The banner panel needs Windows (HWND embedding) and pywebview
+    (Edge WebView2). Any doubt -> no panel, app runs as before."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import webview  # noqa: F401
+    except Exception:
+        return False
+    return True
 FACEBOOK_URL = "https://www.facebook.com/Airdropgod"
 TELEGRAM_URL = "https://t.me/AirdropVsTermux"
 
@@ -729,9 +809,174 @@ TEXT = "#E5EAF5"
 MUTED = "#8A94A8"
 
 
-class App:
-    def __init__(self, root):
+class AdPanel:
+    """The in-flow banner panel: a pywebview (WebView2) window
+    reparented into a dedicated Tk frame at the bottom of the main
+    window, so the ads occupy their own layout space and can never
+    overlay a control or the subtitles.
+
+    Threading: the frame and the timers live on the Tk thread; the
+    pywebview window and its events live on the main thread (see
+    main()). Every failure path — no WebView2 runtime, embed failure,
+    page never loads, rotation error — ends in collapse(): the frame
+    gives up its space, the window shrinks back, and the app behaves
+    exactly as it did without the panel. Ads never gate Start or any
+    other function (that is the separate smartlink gate's job)."""
+
+    def __init__(self, root, frame):
         self.root = root
+        self.frame = frame
+        self.window = None          # pywebview Window (main thread)
+        self.child_hwnd = 0
+        self.loaded = False
+        self.collapsed = False
+        self.destroyed = False
+        self._extended = False
+        self.frame_ready = threading.Event()
+        try:
+            self.frame_hwnd = int(frame.winfo_id())
+        except Exception:
+            self.frame_hwnd = 0
+        if self.frame_hwnd:
+            self.frame_ready.set()
+        frame.bind("<Configure>", self._on_frame_configure)
+        # If the ad page has not loaded shortly after embedding,
+        # treat the panel as failed and collapse it (fail-open).
+        root.after(AD_LOAD_TIMEOUT_MS, self._check_loaded)
+
+    # ---------- wiring from main() ----------
+    def attach_window(self, window):
+        self.window = window
+        window.events.shown += self._on_shown
+        window.events.loaded += self._on_loaded
+
+    # ---------- webview-thread events ----------
+    def _on_shown(self):
+        try:
+            if not self._embed():
+                self.fail()
+                return
+            self.window.load_html(ad_html(), AD_PAGE_URL)
+        except Exception:
+            self.fail()
+
+    def _on_loaded(self):
+        self.loaded = True
+
+    def _embed(self):
+        """Reparent the pywebview window into the Tk ad frame.
+        Windows-only; False on any failure."""
+        import ctypes
+        native = getattr(self.window, "native", None)
+        if native is None or not self.frame_hwnd:
+            return False
+        hwnd = 0
+        try:
+            hwnd = int(native.Handle.ToInt64())
+        except Exception:
+            try:
+                hwnd = int(native.Handle)
+            except Exception:
+                return False
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        style = user32.GetWindowLongW(hwnd, -16)        # GWL_STYLE
+        # WS_CHILD | WS_VISIBLE, and no longer a popup window.
+        style = (style | 0x40000000 | 0x10000000) & ~0x80000000
+        user32.SetWindowLongW(hwnd, -16, style)
+        if not user32.SetParent(hwnd, self.frame_hwnd):
+            return False
+        self.child_hwnd = hwnd
+        self._sync_size()
+        return True
+
+    def _sync_size(self):
+        if not self.child_hwnd:
+            return
+        try:
+            import ctypes
+            w = max(1, int(self.frame.winfo_width()))
+            h = max(1, int(self.frame.winfo_height()))
+            ctypes.windll.user32.MoveWindow(self.child_hwnd, 0, 0,
+                                            w, h, True)
+        except Exception:
+            pass
+
+    def _on_frame_configure(self, _event=None):
+        self._sync_size()
+
+    # ---------- Tk-thread timers ----------
+    def _check_loaded(self):
+        if self.destroyed or self.collapsed:
+            return
+        if self.loaded:
+            self.root.after(AD_ROTATE_MS, self._rotate)
+        elif self.child_hwnd and not self._extended:
+            # Embedded but still loading (slow machine / network):
+            # grant one extension before giving up on the panel.
+            self._extended = True
+            self.root.after(AD_LOAD_TIMEOUT_MS, self._check_loaded)
+        else:
+            self.fail()
+
+    def _rotate(self):
+        """Reload the ad document every 30 s, like Android's banner
+        rotation; skipped while the window is minimized so no
+        invisible impressions are generated."""
+        if self.destroyed or self.collapsed:
+            return
+        try:
+            if self.window is not None and \
+                    str(self.root.state()) != "iconic":
+                self.window.load_html(ad_html(), AD_PAGE_URL)
+        except Exception:
+            self.fail()
+            return
+        self.root.after(AD_ROTATE_MS, self._rotate)
+
+    # ---------- failure / teardown ----------
+    def fail(self):
+        """Collapse the panel; safe to call from either thread."""
+        try:
+            self.root.after(0, self.collapse)
+        except Exception:
+            self.collapse()
+
+    def collapse(self):
+        if self.collapsed or self.destroyed:
+            return
+        self.collapsed = True
+        try:
+            self.frame.pack_forget()
+        except Exception:
+            pass
+        try:
+            h = int(self.root.winfo_height()) - AD_PANEL_HEIGHT
+            w = int(self.root.winfo_width())
+            if h >= 420:
+                self.root.geometry(f"{w}x{h}")
+        except Exception:
+            pass
+        self.destroy()
+
+    def destroy(self):
+        if self.destroyed:
+            return
+        self.destroyed = True
+        win, self.window = self.window, None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+
+class App:
+    def __init__(self, root, ads_enabled=False):
+        self.root = root
+        self.ads_enabled = ads_enabled
+        self.ad_panel = None
         self.settings = Settings()
         self.events = queue.Queue()
         self.client = GeminiClient(self.events)
@@ -762,7 +1007,7 @@ class App:
         s = self.settings
         self.root.title(APP_NAME)
         self.root.configure(bg=BG)
-        self.root.geometry("540x680")
+        self.root.geometry("540x960" if self.ads_enabled else "540x680")
         top = tk.Frame(self.root, bg=BG)
         top.pack(fill="x", padx=14, pady=(12, 0))
         self.title_lbl = tk.Label(top, bg=BG, fg=TEXT,
@@ -881,6 +1126,16 @@ class App:
         self.tran_text = tk.Text(body, height=9, bg=PANEL, fg=TEXT, bd=0,
                                  wrap="word", font=("Segoe UI", 13))
         self.tran_text.pack(fill="both", expand=True, pady=(2, 0))
+
+        # In-flow banner panel: its own fixed space at the very
+        # bottom of the window, below the subtitles. Created only
+        # when main() could offer a webview; AdPanel collapses it
+        # back to zero space if the ads cannot run.
+        if self.ads_enabled:
+            ad_frame = tk.Frame(body, bg=BG, height=AD_PANEL_HEIGHT)
+            ad_frame.pack(fill="x", pady=(8, 0))
+            ad_frame.pack_propagate(False)
+            self.ad_panel = AdPanel(self.root, ad_frame)
 
     def _apply_lang(self):
         t = STR[self.settings["ui_lang"]]
@@ -1169,6 +1424,8 @@ class App:
                         self.client.reconnect())
 
     def _on_close(self):
+        if self.ad_panel is not None:
+            self.ad_panel.destroy()
         try:
             self.client.stop()
             self.engine.stop()
@@ -1178,9 +1435,56 @@ class App:
 
 
 def main():
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    if not _ads_supported():
+        # No pywebview / not Windows: the app exactly as before.
+        root = tk.Tk()
+        App(root)
+        root.mainloop()
+        return
+    # pywebview's GUI loop must own the main thread, so Tk runs in a
+    # worker thread and the webview window is embedded into the Tk
+    # window's ad frame from here. If anything in this path fails,
+    # the panel collapses and the app continues without ads.
+    import webview
+    holder = {}
+
+    def run_tk():
+        root = tk.Tk()
+        holder["app"] = App(root, ads_enabled=True)
+        root.mainloop()
+
+    thread = threading.Thread(target=run_tk, daemon=True)
+    thread.start()
+    panel = None
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        app = holder.get("app")
+        if app is not None and app.ad_panel is not None and \
+                app.ad_panel.frame_ready.is_set():
+            panel = app.ad_panel
+            break
+        time.sleep(0.05)
+    if panel is None:
+        thread.join()       # no ad panel: Tk owns the process
+        return
+    try:
+        try:
+            window = webview.create_window(
+                "", width=540, height=AD_PANEL_HEIGHT, frameless=True,
+                resizable=False, hidden=True, x=-32000, y=-32000,
+                background_color="#0A0F1E")
+        except TypeError:
+            window = webview.create_window(
+                "", width=540, height=AD_PANEL_HEIGHT, frameless=True,
+                resizable=False, x=-32000, y=-32000,
+                background_color="#0A0F1E")
+        panel.attach_window(window)
+        webview.start()
+    except Exception:
+        # WebView2 runtime missing / webview failure: collapse the
+        # panel and let the Tk app run on without ads.
+        panel.fail()
+        thread.join()
 
 
 if __name__ == "__main__":
