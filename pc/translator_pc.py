@@ -19,6 +19,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import queue
 import sys
 import threading
@@ -38,8 +39,8 @@ except ImportError:  # plain PyAudio has no WASAPI loopback; mic still works
 import websockets
 
 APP_NAME = "AI Live Translator"
-PC_VERSION_CODE = 3
-PC_VERSION_NAME = "1.2"
+PC_VERSION_CODE = 11
+PC_VERSION_NAME = "1.3"
 # Live Translate models (id -> display name), mirroring Android v1.22:
 # Gemini 4 Live Translate is the default; 3.5 stays selectable in the UI.
 # (The PC app is translate-only — it has no conversation / non-translate
@@ -167,6 +168,9 @@ STR = {
         "echo_hint": "Tip: if the dub plays on the same speakers that System audio captures, use headphones or pick a different dub output to avoid echo.",
         "start": "Start",
         "stop": "Stop",
+        "btn_connecting": "🔵 Connecting...",
+        "btn_reconnecting": "🔄 Reconnecting...",
+        "btn_live_stop": "🔴 LIVE • Stop",
         "original": "Original",
         "translation": "Translation",
         "widget": "Subtitle widget",
@@ -184,7 +188,8 @@ STR = {
         "ad_seconds": "seconds",
         "ad_close": "Close",
         "update_title": "Update available",
-        "update_body": "A new version of AI Live Translator is available. Please update to keep translating.",
+        "update_body": "A new version of AI Live Translator is available.",
+        "whats_new": "✨ What's new in this update",
         "blocked_body": "This version is no longer supported. Please update to keep translating.",
         "update_now": "Update now",
         "later": "Later",
@@ -205,6 +210,9 @@ STR = {
         "echo_hint": "အကြံပြုချက်: System audio ဖမ်းတဲ့ speaker ကပဲ ဘာသာပြန်အသံ ပြန်ထွက်နေရင် echo ဝင်နိုင်တယ် — နားကြပ်သုံးပါ၊ ဒါမှမဟုတ် dub output device ပြောင်းပါ။",
         "start": "စတင်",
         "stop": "ရပ်",
+        "btn_connecting": "🔵 ချိတ်ဆက်နေသည်...",
+        "btn_reconnecting": "🔄 ပြန် ချိတ်နေသည်...",
+        "btn_live_stop": "🔴 LIVE • ရပ်",
         "original": "မူရင်း",
         "translation": "ဘာသာပြန်",
         "widget": "စာတန်း widget",
@@ -222,7 +230,8 @@ STR = {
         "ad_seconds": "စက္ကန့်",
         "ad_close": "ပိတ်မယ်",
         "update_title": "Version အသစ် ရပါပြီ",
-        "update_body": "AI Live Translator ဗားရှင်းအသစ် ရပါပြီ။ ဆက်လက် အသုံးပြုနိုင်ဖို့ update လုပ်ပေးပါ။",
+        "update_body": "AI Live Translator ဗားရှင်းအသစ် ရပါပြီ။",
+        "whats_new": "✨ ဒီ update မှာ ဘာတွေ အသစ် ပါလဲ",
         "blocked_body": "ဒီ version ကို ဆက် အသုံးပြု၍ မရတော့ပါ။ update လုပ်ပေးပါ။",
         "update_now": "Update လုပ်မယ်",
         "later": "နောက်မှ",
@@ -249,6 +258,8 @@ class Settings:
                 self.data.update(json.load(f))
         except Exception:
             pass
+        if self.data.get("target") not in dict(LANGUAGES):
+            self.data["target"] = "my"
         if self.data.get("model") not in dict(MODELS):
             self.data["model"] = DEFAULT_MODEL
         # One-time migration (mirrors Android v1.17): users on the old 3.5
@@ -335,6 +346,98 @@ def _iso(dt):
         f"{dt.microsecond // 1000:03d}Z"
 
 
+BCP47 = {"my": "my-MM", "en": "en-US", "th": "th-TH", "zh": "zh-CN",
+         "ja": "ja-JP", "ko": "ko-KR", "hi": "hi-IN", "es": "es-ES",
+         "fr": "fr-FR", "de": "de-DE", "vi": "vi-VN", "ms": "ms-MY",
+         "id": "id-ID", "ar": "ar-SA", "ru": "ru-RU", "km": "km-KH",
+         "lo": "lo-LA", "bn": "bn-IN", "ta": "ta-IN", "te": "te-IN",
+         "ur": "ur-PK", "fa": "fa-IR", "tr": "tr-TR", "it": "it-IT",
+         "pt": "pt-BR", "nl": "nl-NL", "pl": "pl-PL", "uk": "uk-UA",
+         "tl": "tl-PH", "sv": "sv-SE", "he": "he-IL", "el": "el-GR"}
+
+
+def _script_of(ch):
+    c = ord(ch)
+    for lo, hi, name in ((0x1000, 0x109F, "my"), (0x0E00, 0x0E7F, "th"),
+                         (0x0900, 0x097F, "hi"), (0xAC00, 0xD7AF, "ko"),
+                         (0x1100, 0x11FF, "ko"), (0x3040, 0x30FF, "ja"),
+                         (0x4E00, 0x9FFF, "cjk"), (0x0400, 0x04FF, "ru"),
+                         (0x0600, 0x06FF, "ar"), (0x0750, 0x077F, "ar"),
+                         (0x0590, 0x05FF, "he"), (0x0370, 0x03FF, "el"),
+                         (0x1200, 0x137F, "et"), (0x1780, 0x17FF, "km"),
+                         (0x0E80, 0x0EFF, "lo"), (0x0980, 0x09FF, "bn"),
+                         (0x0B80, 0x0BFF, "ta"), (0x0C00, 0x0C7F, "te"),
+                         (0x0A00, 0x0A7F, "pa"), (0x0A80, 0x0AFF, "gu"),
+                         (0x0B00, 0x0B7F, "or"), (0x0C80, 0x0CFF, "kn"),
+                         (0x0D00, 0x0D7F, "ml"), (0x0D80, 0x0DFF, "si"),
+                         (0x0F00, 0x0FFF, "bo"), (0x10A0, 0x10FF, "ka"),
+                         (0x0530, 0x058F, "hy")):
+        if lo <= c <= hi:
+            return name
+    return None
+
+
+def wrong_script(target, sample):
+    """Dominant wrong distinctive script in translated output, or None.
+    Mirrors Android code39: >=10 script letters, expected <20%,
+    wrong >60% (fast drift catch)."""
+    expected = {"my": "my", "th": "th", "hi": "hi", "ko": "ko",
+                "ru": "ru", "ar": "ar", "he": "he", "el": "el",
+                "pa": "pa", "gu": "gu", "or": "or", "kn": "kn",
+                "si": "si", "bo": "bo", "et": "et", "km": "km",
+                "lo": "lo", "bn": "bn", "ta": "ta", "te": "te",
+                "ml": "ml", "ka": "ka", "hy": "hy",
+                "ja": "ja", "zh": "cjk"}.get(target)
+    if expected is None:
+        return None
+    counts = {}
+    total = 0
+    for ch in sample:
+        s = _script_of(ch)
+        if s:
+            total += 1
+            counts[s] = counts.get(s, 0) + 1
+    if total < 10:
+        return None
+    exp = counts.get("ja", 0) + counts.get("cjk", 0) if expected == "ja" \
+        else counts.get(expected, 0)
+    if exp * 5 >= total:
+        return None
+    top, n = max(counts.items(), key=lambda kv: kv[1])
+    if top == expected or (expected == "ja" and top == "cjk"):
+        return None
+    return top if n * 5 > total * 3 else None
+
+
+def clean_subtitle(target, text):
+    """code9: subtitles are ASR of the dub audio; Burmese dub speech
+    gets mis-transcribed with Thai words mixed in while audio is
+    correct. Strip other distinctive scripts for display; watchdog
+    still judges the raw text. Latin/digits/punct kept."""
+    expected = {"my", "th", "hi", "ko", "ru", "ar", "he", "el", "pa",
+                "gu", "or", "kn", "si", "bo", "et", "km", "lo", "bn",
+                "ta", "te", "ml", "ka", "hy"}
+    if target == "ja":
+        keep = {"ja", "cjk"}
+    elif target == "zh":
+        keep = {"cjk"}
+    elif target in expected:
+        keep = {target}
+    else:
+        return text
+    out = []
+    removed = False
+    for ch in text:
+        sc = _script_of(ch)
+        if sc is not None and sc not in keep:
+            removed = True
+            continue
+        out.append(ch)
+    if not removed:
+        return text
+    return re.sub(r" {2,}", " ", "".join(out))
+
+
 class GeminiClient:
     """asyncio port of the Android GeminiLiveClient (token auth + one-time
     key fallback, session resumption, goAway resume, pending-audio queue).
@@ -358,9 +461,28 @@ class GeminiClient:
         self.resume_tried_since_ready = False
         self.pending_audio = []
         self._send_lock = None
+        # Session-survival (1.3): token age, watchdog timestamps,
+        # resume-failure fresh-connect fallback.
+        self.token_minted_at = 0.0
+        self.last_server_at = 0.0
+        self.last_chunk_at = 0.0
+        self.send_failures = 0
+        self.resume_in_progress = False
+        self.resume_fallback_tried = False
+        # Output-script watchdog + last setup actually sent.
+        self.last_setup = ""
+        self._script_sample = ""
+        self._script_armed = True
+        self._script_fresh_tried = False
+        self._script_fresh_count = 0
+        self._script_last_fresh = 0.0
+        # Idle-pause + drift mute (code8).
+        self.idle_paused = False
+        self.suppress_audio = False
 
     # ---------- public API (called from GUI thread) ----------
-    def start(self, api_key, voice, target_code, model=DEFAULT_MODEL):
+    def start(self, api_key, voice, target_code, model=DEFAULT_MODEL,
+              _watchdog_retry=False):
         self.api_key = api_key
         self.voice = voice
         self.target_code = target_code
@@ -371,6 +493,12 @@ class GeminiClient:
         self.used_key_fallback = False
         self.initial_connect = True
         self.became_ready = False
+        self.resume_in_progress = False
+        self._script_sample = ""
+        self._script_armed = True
+        self.idle_paused = False
+        if not _watchdog_retry:
+            self._script_fresh_tried = False
         self._run(self._connect_fresh())
 
     def stop(self):
@@ -382,6 +510,7 @@ class GeminiClient:
             asyncio.run_coroutine_threadsafe(self._close_ws(ws), self.loop)
 
     def send_audio(self, pcm_bytes):
+        self.last_chunk_at = time.time()
         b64 = base64.b64encode(pcm_bytes).decode("ascii")
         if not self.setup_done:
             self.pending_audio.append(b64)
@@ -389,7 +518,25 @@ class GeminiClient:
             return
         self._run(self._send_audio_now(b64))
 
+    def pause_for_idle(self):
+        # Silence >4 s (loopback): close cleanly, fresh session on
+        # audio return. closed_by_user so close != reconnect trigger.
+        self.closed_by_user = True
+        self.idle_paused = True
+        self.setup_done = False
+        self.resumption_handle = None
+        self.pending_audio = []
+        old, self.ws = self.ws, None
+        if old is not None and self.loop is not None:
+            asyncio.run_coroutine_threadsafe(self._close_ws(old), self.loop)
+
     def reconnect(self):
+        # Live-translate: continuous stream, no resumption handle
+        # reuse (code8) — always a clean fresh session.
+        if "live-translate" in self.model:
+            self.start(self.api_key, self.voice, self.target_code,
+                       self.model, _watchdog_retry=True)
+            return
         self.closed_by_user = False
         old, self.ws = self.ws, None
         if old is not None and self.loop is not None:
@@ -457,16 +604,34 @@ class GeminiClient:
         if token is None or self.closed_by_user:
             return
         self.token = token
+        self.token_minted_at = time.time()
         url = WS_URL + "?access_token=" + urllib.parse.quote(token, safe="")
         await self._open_socket(url, mode="token")
 
     async def _resume(self):
+        if "live-translate" in self.model:
+            self.start(self.api_key, self.voice, self.target_code,
+                       self.model, _watchdog_retry=True)
+            return
         self.resume_tried_since_ready = True
-        if self.token:
+        self.setup_done = False
+        if not self.resumption_handle:
+            # Nothing resumable: fresh session only.
+            self.start(self.api_key, self.voice, self.target_code, self.model)
+            return
+        self.resume_in_progress = True
+        if self.token and time.time() - self.token_minted_at < 25 * 60:
             url = WS_URL + "?access_token=" + urllib.parse.quote(self.token, safe="")
             await self._open_socket(url, mode="token")
         else:
-            await self._connect_fresh()
+            # Token expired/near expiry (30 min): mint fresh, keep handle.
+            token = await self._mint_token()
+            if token is None or self.closed_by_user:
+                return
+            self.token = token
+            self.token_minted_at = time.time()
+            url = WS_URL + "?access_token=" + urllib.parse.quote(token, safe="")
+            await self._open_socket(url, mode="token")
 
     async def _open_socket(self, url, mode):
         self.became_ready = False
@@ -477,6 +642,8 @@ class GeminiClient:
             if self.closed_by_user:
                 return
             if mode == "token" and self._try_fallback():
+                return
+            if self._try_resume_fallback():
                 return
             status = getattr(e, "status", None) or getattr(e, "status_code", None)
             if status in (401, 403):
@@ -498,7 +665,18 @@ class GeminiClient:
             if not self.closed_by_user and ws is self.ws:
                 if self._try_fallback():
                     return
+                if self._try_resume_fallback():
+                    return
                 self.events.put(("closed", ""))
+
+    def _try_resume_fallback(self):
+        if (self.closed_by_user or not self.resume_in_progress or
+                self.resume_fallback_tried or self.became_ready):
+            return False
+        self.resume_fallback_tried = True
+        self.resume_in_progress = False
+        self.start(self.api_key, self.voice, self.target_code, self.model)
+        return True
 
     def _try_fallback(self):
         """One automatic retry with API-key auth when the token connection
@@ -512,13 +690,14 @@ class GeminiClient:
         return True
 
     async def _send_setup(self):
+        is_translate = "live-translate" in self.model
         gen = {
             "responseModalities": ["AUDIO"],
+            # code8: live-translate speechConfig = voiceName ONLY.
+            # languageCode "my-MM" is not in the API supported list.
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig":
                                              {"voiceName": self.voice}}},
-            # Echo OFF (mirrors Android v1.19): with echo on, the
-            # translate model repeats the source-language opening back
-            # at the user before the translation.
+            # Echo OFF (mirrors Android v1.19).
             "translationConfig": {"targetLanguageCode": self.target_code,
                                   "echoTargetLanguage": False},
         }
@@ -526,10 +705,37 @@ class GeminiClient:
             "model": "models/" + self.model,
             "generationConfig": gen,
             "inputAudioTranscription": {},
-            "outputAudioTranscription": {},
-            "sessionResumption": ({"handle": self.resumption_handle}
-                                  if self.resumption_handle else {}),
+            # code9: pin output transcription to target language so
+            # Burmese dub audio is not mis-transcribed as Thai.
+            "outputAudioTranscription": {
+                "languageCodes": [BCP47.get(self.target_code,
+                                            self.target_code)]},
+            # code8: no sessionResumption for live-translate.
+            **({} if is_translate else
+               {"sessionResumption": ({"handle": self.resumption_handle}
+                                      if self.resumption_handle else {})}),
+            # code7: NO compression for live-translate — sliding window
+            # drops translation anchoring, output drifts after pauses.
+            **({} if is_translate else
+               {"contextWindowCompression": {"slidingWindow": {}}}),
         }
+        if self.model == "gemini-4-live-translate":
+            # code8: gemini-4-live-translate supports systemInstruction;
+            # lock target language matching translationConfig.
+            target_name = dict(LANGUAGES).get(self.target_code,
+                                              self.target_code)
+            setup["systemInstruction"] = {"parts": [{"text": (
+                "You are a strict real-time speech translator. "
+                f"Translate all incoming speech into natural "
+                f"{target_name} ({self.target_code}). "
+                f"RESPOND IN {target_name}. YOU MUST RESPOND "
+                f"UNMISTAKABLY IN {target_name}. "
+                "Never switch to or output any other language. "
+                "During silence or background noise, remain silent "
+                "and output nothing. Speak ONLY the translation.")}]}
+        self.last_setup = (f"model={self.model} target={self.target_code} "
+                           f"resume={bool(self.resumption_handle) and not is_translate}")
+        self.events.put(("setup", self.last_setup))
         await self.ws.send(json.dumps({"setup": setup}))
 
     async def _send_audio_now(self, b64):
@@ -541,10 +747,16 @@ class GeminiClient:
         try:
             async with self._send_lock:
                 await ws.send(json.dumps(payload))
+            self.send_failures = 0
         except Exception:
-            pass
+            self.send_failures += 1
+            if self.send_failures == 20 and not self.closed_by_user:
+                # Dead socket that never raised in the reader: surface
+                # it so the GUI reconnect loop takes over.
+                self.events.put(("closed", ""))
 
     def _handle(self, raw):
+        self.last_server_at = time.time()
         try:
             msg = json.loads(raw)
         except Exception:
@@ -554,14 +766,23 @@ class GeminiClient:
             self.became_ready = True
             self.initial_connect = False
             self.resume_tried_since_ready = False
+            self.resume_in_progress = False
+            self.resume_fallback_tried = False
+            self.send_failures = 0
+            self._script_sample = ""
+            self._script_armed = True
+            self.suppress_audio = False
+            self.idle_paused = False
             pending, self.pending_audio = self.pending_audio, []
             for b64 in pending:
                 self._run(self._send_audio_now(b64))
             self.events.put(("ready", ""))
         elif "sessionResumptionUpdate" in msg:
-            h = (msg.get("sessionResumptionUpdate") or {}).get("newHandle", "")
-            if h:
-                self.resumption_handle = h
+            u = msg.get("sessionResumptionUpdate") or {}
+            if u.get("resumable", True) is False:
+                self.resumption_handle = None
+            elif u.get("newHandle"):
+                self.resumption_handle = u["newHandle"]
         elif "goAway" in msg:
             self.events.put(("goaway", ""))
         elif "serverContent" in msg:
@@ -573,11 +794,45 @@ class GeminiClient:
                 self.events.put(("original", it))
             ot = (sc.get("outputTranscription") or {}).get("text", "")
             if ot:
-                self.events.put(("translated", ot))
+                if not self.closed_by_user:
+                    # Rolling watchdog: judge last ~240 chars, never disarm.
+                    self._script_sample = (self._script_sample + ot)[-240:]
+                    wrong = wrong_script(self.target_code,
+                                         self._script_sample)
+                    if wrong:
+                        detail = (f"output language watchdog: "
+                                  f"target={self.target_code} but "
+                                  f"output script={wrong}")
+                        # Cut wrong-language audio immediately (code8).
+                        self.suppress_audio = True
+                        self.events.put(("flush_dub", ""))
+                        if time.time() - self._script_last_fresh > 60:
+                            self._script_fresh_count = 0
+                        if (self._script_fresh_count < 5 and
+                                time.time() - self._script_last_fresh > 5):
+                            self._script_fresh_count += 1
+                            self._script_last_fresh = time.time()
+                            self._script_sample = ""
+                            self.events.put(("setup", detail +
+                                             " -> fresh reconnect"))
+                            old, self.ws = self.ws, None
+                            self.setup_done = False
+                            if old is not None and self.loop is not None:
+                                asyncio.run_coroutine_threadsafe(
+                                    self._close_ws(old), self.loop)
+                            self.start(self.api_key, self.voice,
+                                       self.target_code, self.model,
+                                       _watchdog_retry=True)
+                            return
+                        self.events.put(("wrong_language", detail))
+                        return
+                cleaned = clean_subtitle(self.target_code, ot)
+                if cleaned.strip() or not ot.strip():
+                    self.events.put(("translated", cleaned))
             parts = ((sc.get("modelTurn") or {}).get("parts")) or []
             for part in parts:
                 data = (part.get("inlineData") or {}).get("data", "")
-                if data:
+                if data and not self.suppress_audio:
                     try:
                         self.events.put(("audio", base64.b64decode(data)))
                     except Exception:
@@ -600,9 +855,11 @@ class AudioEngine:
     PCM chunks; dub playback resampled from 24 kHz to the output device's
     own sample rate, with software volume."""
 
-    def __init__(self, on_chunk, on_error):
+    def __init__(self, on_chunk, on_error, on_pause_idle=None):
         self.on_chunk = on_chunk        # called with bytes (100 ms, 16 kHz)
         self.on_error = on_error
+        self.on_pause_idle = on_pause_idle
+        self.mode = "system"
         self.pa = None
         self.in_stream = None
         self.out_stream = None
@@ -703,6 +960,7 @@ class AudioEngine:
 
     # ---------- lifecycle ----------
     def start(self, mode, dub_device_index=-1):
+        self.mode = mode
         self.stop()
         self.pa = pyaudio.PyAudio()
         self.in_stream, rate, channels = self._open_input(mode)
@@ -751,6 +1009,11 @@ class AudioEngine:
     def _capture_loop(self, rate, channels):
         resampler = Resampler(rate)
         acc = np.zeros(0, dtype=np.int16)
+        last_emit = time.time()
+        # Idle-pause (code8): loopback/system mode only, never mic.
+        manage_idle = self.mode != "mic"
+        last_non_silent = time.time()
+        idle_paused = False
         while self.running:
             try:
                 raw = self.in_stream.read(1024, exception_on_overflow=False)
@@ -767,8 +1030,40 @@ class AudioEngine:
             pcm = (np.clip(out, -1.0, 1.0) * 32767).astype(np.int16)
             acc = np.concatenate([acc, pcm])
             while len(acc) >= CHUNK_SAMPLES:
-                self.on_chunk(acc[:CHUNK_SAMPLES].tobytes())
+                chunk = acc[:CHUNK_SAMPLES]
                 acc = acc[CHUNK_SAMPLES:]
+                now = time.time()
+                active = (not manage_idle or
+                          int(np.max(np.abs(chunk.astype(np.int32)))) > 12)
+                if active:
+                    last_non_silent = now
+                    if idle_paused:
+                        idle_paused = False
+                        if self.on_pause_idle:
+                            self.on_pause_idle(False)
+                    self.on_chunk(chunk.tobytes())
+                    last_emit = now
+                elif not idle_paused:
+                    if now - last_non_silent > 4.0:
+                        idle_paused = True
+                        if self.on_pause_idle:
+                            self.on_pause_idle(True)
+                    else:
+                        # Continuous silence frames while pause short.
+                        self.on_chunk(chunk.tobytes())
+                        last_emit = now
+                # idle_paused + silent: send nothing.
+            # WASAPI loopback stall (read returned but no chunk):
+            # continuous silence up to 4 s, then idle-pause.
+            if manage_idle and not idle_paused and \
+                    time.time() - last_emit > 0.1:
+                if time.time() - last_non_silent > 4.0:
+                    idle_paused = True
+                    if self.on_pause_idle:
+                        self.on_pause_idle(True)
+                else:
+                    self.on_chunk(bytes(CHUNK_SAMPLES * 2))
+                    last_emit = time.time()
 
     def _play_loop(self):
         while self.running:
@@ -985,9 +1280,12 @@ class App:
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
         self.engine = AudioEngine(
             on_chunk=lambda b: self.client.send_audio(b),
-            on_error=lambda m: self.events.put(("error", m)))
+            on_error=lambda m: self.events.put(("error", m)),
+            on_pause_idle=lambda paused: self.events.put(
+                ("pause_idle", paused)))
         self.session_active = False
         self.is_ready = False
+        self.ui_state = "idle"  # idle|connecting|live|reconnecting
         self.reconnects = 0
         self.version_blocked = False
         self.update_url = ""
@@ -1062,8 +1360,19 @@ class App:
         self.target_var = tk.StringVar(value=dict(LANGUAGES)[s["target"]]
                                        if s["target"] in dict(LANGUAGES)
                                        else "Myanmar")
-        ttk.Combobox(left, textvariable=self.target_var, state="readonly",
-                     values=[n for _, n in LANGUAGES]).pack(fill="x")
+        self.target_combo = ttk.Combobox(
+            left, textvariable=self.target_var, state="readonly",
+            values=[n for _, n in LANGUAGES])
+        self.target_combo.pack(fill="x")
+        # Save the target language the moment the user picks it (by code),
+        # not only at session start; and ignore mouse-wheel over the
+        # combobox so scrolling the window can never change it silently
+        # (Jing, 2026-12-14: Myanmar flipped to Thai/English by itself).
+        self.target_combo.bind("<<ComboboxSelected>>",
+                               self._on_target_selected)
+        self.target_combo.bind("<MouseWheel>", lambda e: "break")
+        self.target_combo.bind("<Button-4>", lambda e: "break")
+        self.target_combo.bind("<Button-5>", lambda e: "break")
         right = tk.Frame(row, bg=BG)
         right.pack(side="left", fill="x", expand=True, padx=(10, 0))
         self.voice_lbl = tk.Label(right, bg=BG, fg=MUTED, anchor="w")
@@ -1155,13 +1464,34 @@ class App:
         self.dub_lbl.config(text=t["dub_device"])
         self.echo_hint.config(text=t["echo_hint"])
         self.vol_lbl.config(text=t["volume"])
-        self.start_btn.config(text=t["stop"] if self.session_active
-                              else t["start"])
+        self._refresh_button()
         self.widget_btn.config(text=t["widget"])
         self.orig_lbl.config(text=t["original"])
         self.tran_lbl.config(text=t["translation"])
         if not self.session_active:
             self.status_lbl.config(text=t["ready"])
+
+    def _refresh_button(self):
+        """One consistent state on the button (Jing 2026-12-14):
+        Connecting/Reconnecting until truly live; LIVE+Stop only
+        when ready. Tapping while connecting still cancels."""
+        t = STR[self.settings["ui_lang"]]
+        label = {"live": t["btn_live_stop"],
+                 "connecting": t["btn_connecting"],
+                 "reconnecting": t["btn_reconnecting"]}.get(
+                     self.ui_state, t["start"])
+        self.start_btn.config(text=label)
+
+    def _set_ui_state(self, state):
+        self.ui_state = state
+        self._refresh_button()
+
+    def _on_target_selected(self, _event=None):
+        name_to_code = {n: c for c, n in LANGUAGES}
+        code = name_to_code.get(self.target_var.get())
+        if code:
+            self.settings["target"] = code
+            self.settings.save()
 
     def _toggle_lang(self):
         self.settings["ui_lang"] = ("en" if self.settings["ui_lang"] == "my"
@@ -1219,7 +1549,7 @@ class App:
         self.session_active = True
         self.is_ready = False
         self.reconnects = 0
-        self.start_btn.config(text=t["stop"])
+        self._set_ui_state("connecting")
         self.client.start(s["api_key"], s["voice"], s["target"], s["model"])
 
     def _stop_session(self):
@@ -1228,7 +1558,7 @@ class App:
         self.is_ready = False
         self.client.stop()
         self.engine.stop()
-        self.start_btn.config(text=t["start"])
+        self._set_ui_state("idle")
         self.status_lbl.config(text=t["stopped"], fg=ACCENT)
 
     # ---------------- ad gate ----------------
@@ -1291,6 +1621,16 @@ class App:
             self.version_blocked = True
             self.root.after(0, lambda: self._show_update_dialog(blocked=True))
         elif PC_VERSION_CODE < latest:
+            lang = self.settings.data.get("ui_lang", "my")
+            notes = cfg.get("notes_" + lang) or cfg.get("whats_new_" + lang) or []
+            if isinstance(notes, str):
+                notes = [x.strip() for x in notes.split("\n") if x.strip()]
+            self.update_notes = notes
+            import time as _t
+            if (self.settings.data.get("vc_dismissed_code") == latest
+                    and _t.time() - float(self.settings.data.get("vc_dismissed_at", 0) or 0) < 86400):
+                return
+            self.update_latest = latest
             self.root.after(0, lambda: self._show_update_dialog(blocked=False))
 
     def _show_update_dialog(self, blocked):
@@ -1301,6 +1641,10 @@ class App:
         win.geometry("380x180")
         win.transient(self.root)
         msg = t["blocked_body"] if blocked else t["update_body"]
+        notes = getattr(self, "update_notes", []) or []
+        if notes:
+            msg += "\n\n" + t.get("whats_new", "") + "\n" + "\n".join("• " + str(n) for n in notes)
+        win.geometry("420x" + str(180 + 22 * len(notes)))
         tk.Label(win, bg=BG, fg=TEXT, wraplength=340, justify="center",
                  font=("Segoe UI", 11), text=msg).pack(padx=16, pady=(20, 12))
         row = tk.Frame(win, bg=BG)
@@ -1311,8 +1655,17 @@ class App:
                                                    "https://github.com/stupidiots/AI-Live-Translator/releases/latest"),
                                    win.destroy())).pack(side="left")
         if not blocked:
+            def _later():
+                import time as _t
+                self.settings["vc_dismissed_code"] = getattr(self, "update_latest", 0)
+                self.settings["vc_dismissed_at"] = _t.time()
+                try:
+                    self.settings.save()
+                except Exception:
+                    pass
+                win.destroy()
             tk.Button(row, bg=PANEL, fg=TEXT, bd=0, padx=14, pady=6,
-                      text=t["later"], command=win.destroy).pack(
+                      text=t["later"], command=_later).pack(
                           side="left", padx=(10, 0))
         else:
             win.protocol("WM_DELETE_WINDOW", lambda: None)
@@ -1368,7 +1721,17 @@ class App:
                 if kind == "ready":
                     self.is_ready = True
                     self.reconnects = 0
+                    self._set_ui_state("live")
                     self.status_lbl.config(text=t["live"], fg=ACCENT)
+                elif kind == "setup":
+                    # Setup actually sent (model+target, no key): keep
+                    # it visible in the status record for diagnosis.
+                    self.last_setup = payload
+                elif kind == "wrong_language":
+                    if self.session_active:
+                        self._stop_session()
+                    self.status_lbl.config(
+                        text=t["err_prefix"] + str(payload), fg="#F87171")
                 elif kind == "original":
                     self.orig_line += payload
                     self._append(self.orig_text, payload)
@@ -1383,6 +1746,25 @@ class App:
                     self.engine.play_dub(payload)
                 elif kind == "interrupted":
                     self.engine.flush_dub()
+                elif kind == "flush_dub":
+                    self.engine.flush_dub()
+                elif kind == "pause_idle":
+                    if self.session_active:
+                        if payload:
+                            self.client.pause_for_idle()
+                            self.is_ready = False
+                            self._set_ui_state("connecting")
+                            self.status_lbl.config(
+                                text=t["connecting"], fg=ACCENT)
+                        elif self.client.idle_paused:
+                            self._set_ui_state("connecting")
+                            self.status_lbl.config(
+                                text=t["connecting"], fg=ACCENT)
+                            self.client.start(
+                                self.settings["api_key"],
+                                self.settings["voice"],
+                                self.settings["target"],
+                                self.settings["model"])
                 elif kind == "turn":
                     if self.orig_line and not self.orig_line.endswith("\n"):
                         self._append(self.orig_text, "\n")
@@ -1397,6 +1779,11 @@ class App:
                     if self.session_active:
                         self._maybe_reconnect(t)
                 elif kind == "auth_error":
+                    if self.session_active and self.is_ready:
+                        # Expired ephemeral token mid-session: reconnect
+                        # (fresh token/session) instead of dying.
+                        self._maybe_reconnect(t)
+                        continue
                     if self.session_active:
                         self._stop_session()
                     self.status_lbl.config(text=t["err_prefix"] + str(payload),
@@ -1409,18 +1796,28 @@ class App:
                                                str(payload), fg="#F87171")
         except queue.Empty:
             pass
+        # Watchdog: session claims ready but no audio chunk for >5 s
+        # (loopback stall / capture thread died): send silence keepalive
+        # and show reconnecting honestly if sends are failing.
+        if self.session_active and self.is_ready and \
+                not self.client.idle_paused:
+            if (self.client.last_chunk_at and
+                    time.time() - self.client.last_chunk_at > 5):
+                self.client.send_audio(bytes(CHUNK_SAMPLES * 2))
+            if self.client.send_failures >= 20:
+                self._set_ui_state("reconnecting")
+                self.status_lbl.config(text=t["reconnecting"], fg=ACCENT)
         self.root.after(60, self._pump)
 
     def _maybe_reconnect(self, t):
-        if self.reconnects >= 5:
-            self._stop_session()
-            self.status_lbl.config(text=t["err_prefix"] + "connection lost",
-                                   fg="#F87171")
-            return
+        # Never give up while the user-started session is alive: fast
+        # retries first, then 20 s backoff (drop during absence recovers).
         self.reconnects += 1
         self.is_ready = False
+        self._set_ui_state("reconnecting")
         self.status_lbl.config(text=t["reconnecting"], fg=ACCENT)
-        self.root.after(2500, lambda: self.session_active and
+        delay = 2500 if self.reconnects <= 5 else 20000
+        self.root.after(delay, lambda: self.session_active and
                         self.client.reconnect())
 
     def _on_close(self):
