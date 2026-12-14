@@ -39,7 +39,7 @@ except ImportError:  # plain PyAudio has no WASAPI loopback; mic still works
 import websockets
 
 APP_NAME = "AI Live Translator"
-PC_VERSION_CODE = 11
+PC_VERSION_CODE = 12
 PC_VERSION_NAME = "1.3"
 # Live Translate models (id -> display name), mirroring Android v1.22:
 # Gemini 4 Live Translate is the default; 3.5 stays selectable in the UI.
@@ -244,6 +244,41 @@ def settings_path():
     folder = os.path.join(base, "AILiveTranslator")
     os.makedirs(folder, exist_ok=True)
     return os.path.join(folder, "settings.json")
+
+
+def stats_ping():
+    """Anonymous daily user counter: random install UUID + version only.
+    No personal data, no API keys. Fails silently offline."""
+    def run():
+        try:
+            import uuid as _uuid
+            folder = os.path.dirname(settings_path())
+            path = os.path.join(folder, "stats.json")
+            data = {}
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                pass
+            today = datetime.now().strftime("%Y-%m-%d")
+            if data.get("last_ping_date") == today:
+                return
+            if not data.get("install_id"):
+                data["install_id"] = str(_uuid.uuid4())
+            body = json.dumps({"install_id": data["install_id"],
+                               "version_code": PC_VERSION_CODE,
+                               "platform": "pc"}).encode()
+            req = urllib.request.Request(
+                "https://translator-stats.airdrop-scout.workers.dev/ping",
+                data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                if 200 <= r.status < 300:
+                    data["last_ping_date"] = today
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True).start()
 
 
 class Settings:
@@ -1832,6 +1867,7 @@ class App:
 
 
 def main():
+    stats_ping()
     if not _ads_supported():
         # No pywebview / not Windows: the app exactly as before.
         root = tk.Tk()
